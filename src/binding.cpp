@@ -505,10 +505,40 @@ const v8::Value* v8__Isolate__ThrowException(
     return local_to_ptr(isolate->ThrowException(ptr_to_local(&exception)));
 }
 
+// WIN-PORT FIX: on Win64 a function returning MaybeLocal<Promise> is passed a
+// hidden sret buffer in RCX, shifting the five Local<> arguments one register
+// to the right. The Zig callback uses the plain C ABI (pointer returned in
+// RAX), so registering it directly put the sret buffer into c_context and
+// made GetAlignedPointerFromEmbedderData() fail its IsNativeContext DCHECK.
+// Register this C++ shim with V8 instead: V8 calls it with the correct C++
+// ABI, and it forwards the real arguments to the Zig callback.
+typedef void* (*ZigHostImportModuleDynamicallyCallback)(
+        const v8::Context*, const v8::Data*, const v8::Value*,
+        const v8::String*, const v8::FixedArray*);
+
+static ZigHostImportModuleDynamicallyCallback zig_dynamic_import_callback = nullptr;
+
+static v8::MaybeLocal<v8::Promise> win_port_dynamic_import_shim(
+        v8::Local<v8::Context> context,
+        v8::Local<v8::Data> host_defined_options,
+        v8::Local<v8::Value> resource_name,
+        v8::Local<v8::String> specifier,
+        v8::Local<v8::FixedArray> import_attributes) {
+    void* result = zig_dynamic_import_callback(
+        local_to_ptr(context),
+        local_to_ptr(host_defined_options),
+        local_to_ptr(resource_name),
+        local_to_ptr(specifier),
+        local_to_ptr(import_attributes));
+    return ptr_to_maybe_local(static_cast<const v8::Promise*>(result));
+}
+
 void v8__Isolate__SetHostImportModuleDynamicallyCallback(
         v8::Isolate* isolate,
         v8::HostImportModuleDynamicallyCallback callback) {
-    isolate->SetHostImportModuleDynamicallyCallback(callback);
+    zig_dynamic_import_callback =
+        reinterpret_cast<ZigHostImportModuleDynamicallyCallback>(callback);
+    isolate->SetHostImportModuleDynamicallyCallback(win_port_dynamic_import_shim);
 }
 
 void v8__Isolate__SetHostInitializeImportMetaObjectCallback(
@@ -1053,12 +1083,40 @@ const v8::FixedArray* v8__Module__GetModuleRequests(const v8::Module& self) {
     return local_to_ptr(self.GetModuleRequests());
 }
 
+// WIN-PORT FIX: ResolveModuleCallback also returns MaybeLocal<Module>, so it
+// suffers the same Win64 sret register shift as the dynamic import callback
+// (see win_port_dynamic_import_shim above). InstantiateModule() invokes the
+// callback synchronously, so a saved/restored global is sufficient here.
+typedef void* (*ZigResolveModuleCallback)(
+        const v8::Context*, const v8::String*, const v8::FixedArray*,
+        const v8::Module*);
+
+static ZigResolveModuleCallback zig_resolve_module_callback = nullptr;
+
+static v8::MaybeLocal<v8::Module> win_port_resolve_module_shim(
+        v8::Local<v8::Context> context,
+        v8::Local<v8::String> specifier,
+        v8::Local<v8::FixedArray> import_attributes,
+        v8::Local<v8::Module> referrer) {
+    void* result = zig_resolve_module_callback(
+        local_to_ptr(context),
+        local_to_ptr(specifier),
+        local_to_ptr(import_attributes),
+        local_to_ptr(referrer));
+    return ptr_to_maybe_local(static_cast<const v8::Module*>(result));
+}
+
 void v8__Module__InstantiateModule(
         const v8::Module& self,
         const v8::Context& ctx,
         v8::Module::ResolveModuleCallback cb,
         v8::Maybe<bool>* out) {
-    *out = ptr_to_local(&self)->InstantiateModule(ptr_to_local(&ctx), cb);
+    ZigResolveModuleCallback prev = zig_resolve_module_callback;
+    zig_resolve_module_callback =
+        reinterpret_cast<ZigResolveModuleCallback>(cb);
+    *out = ptr_to_local(&self)->InstantiateModule(
+        ptr_to_local(&ctx), win_port_resolve_module_shim);
+    zig_resolve_module_callback = prev;
 }
 
 const v8::Value* v8__Module__Evaluate(
